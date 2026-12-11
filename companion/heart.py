@@ -22,6 +22,16 @@ def midnight(now):
     return datetime.fromtimestamp(now,CST).replace(hour=0,minute=0,second=0,microsecond=0).timestamp()
 
 
+# Group rows deliberately carry no speaker or chat transcript into a private model request.
+VENT_SUMMARIES = {
+    "group_shushed": "在群里搭话时被要求安静，有点不好意思。",
+    "group_scolded": "在群里挨了凶，有点委屈。",
+    "group_ignored": "在群里主动搭话后冷了场，有点失落。",
+}
+VENT_LIFETIME = 12 * 3600
+EVALUATION_COOLDOWN = 45 * 60
+
+
 class HeartScheduler:
     def __init__(self, store, providers, owner_key, send, clock=time, cfg=None, persona=None):
         self.store, self.db, self.providers = store,store.db,providers
@@ -62,19 +72,82 @@ class HeartScheduler:
             return "daily_quota"
         last_eval = self.db.execute("""SELECT MAX(finished) FROM proactive_runs WHERE chat_key=?
             AND status IN ('skipped','failed')""",(self.key,)).fetchone()[0]
-        if last_eval is not None and now-last_eval<2700:
+        if last_eval is not None and now-last_eval<EVALUATION_COOLDOWN:
             return "evaluation_cooldown"
         if self.store.psyche(self.key,now)["relationship"]["boundary_tension"]>=.1:
             return "space_requested"
         return ""
 
+    def pending_vents(self, now):
+        cutoff = now - VENT_LIFETIME
+        self.db.execute("UPDATE group_affect_events SET vent_status='expired' WHERE vent_status='pending' AND created<?",
+                        (cutoff,))
+        return self.db.execute("""SELECT kind, count(*) AS n, max(created) AS latest, max(id) AS last_id
+            FROM group_affect_events WHERE vent_status='pending' AND created BETWEEN ? AND ?
+            AND kind IN ('group_shushed','group_scolded','group_ignored') GROUP BY kind ORDER BY kind""",
+                               (cutoff, now)).fetchall()
+
+    def vent_retry_after(self, pending, *, failed_at=None):
+        # Rows are append-only. A new event or expiry changes this ordered batch signature.
+        signature = [[r["kind"], r["n"], r["last_id"]] for r in pending]
+        name = "vent_retry:" + self.key
+        if failed_at is not None:
+            state = {"batch":signature, "until":failed_at + EVALUATION_COOLDOWN}
+            self.db.execute("INSERT OR REPLACE INTO settings(name,value) VALUES(?,?)", (name,dump(state)))
+            return state["until"]
+        row = self.db.execute("SELECT value FROM settings WHERE name=?", (name,)).fetchone()
+        state = json.loads(row[0]) if row else {}
+        return state.get("until", 0) if state.get("batch") == signature else 0
+
+    def vent_gate(self, now, pending=None):
+        from .policy import in_quiet_hours
+        if pending is None:
+            pending = self.pending_vents(now)
+        limit = int(self.cfg.get("group_vent_daily_limit", 2))
+        if not self.cfg.get("group_vent_enabled", True) or limit <= 0:
+            return "vent_disabled"
+        counts = {row["kind"]:row["n"] for row in pending}
+        if not (counts.get("group_shushed") or counts.get("group_scolded")
+                or counts.get("group_ignored", 0) >= int(self.cfg.get("vent_ignore_threshold", 2))):
+            return "no_vent"
+        if in_quiet_hours(self.cfg, now):
+            return "quiet_hours"
+        if not self.key.startswith("private:") or (self.store.owner_key and self.store.owner_key != self.key):
+            return "no_contact"
+        conv = self.store.conversation(self.key)
+        if not conv or conv["last_user_at"] is None:
+            return "no_contact"
+        if now - max(row["latest"] for row in pending) < 180:
+            return "settling"
+        user_at = max(conv["last_user_at"], self.last_arrival or 0)
+        if now - max(user_at, conv["last_bot_at"] or 0) < 300:
+            return "quiet_window"
+        last, today = self.db.execute("""SELECT max(finished),
+            count(CASE WHEN finished >= ? AND status IN ('sent','partial') THEN 1 END)
+            FROM proactive_runs WHERE chat_key=? AND kind='group_vent'
+            AND status IN ('sent','partial','unknown')""", (midnight(now), self.key)).fetchone()
+        if today >= limit:
+            return "daily_quota"
+        if last is not None:
+            if user_at <= last:
+                return "await_reply"
+            if now - last < int(self.cfg.get("group_vent_cooldown_s", 7200)):
+                return "cooldown"
+        if now < self.vent_retry_after(pending):
+            return "evaluation_cooldown"
+        if self.store.psyche(self.key, now)["relationship"]["boundary_tension"] >= .1:
+            return "space_requested"
+        return ""
+
     def motive(self,now):
+        if not self.vent_gate(now):
+            return "group_vent"
         daily_cap = self.cfg.get("heart_daily_limit", 2)
-        if daily_cap <= 0:
+        if daily_cap <= 0 or not self.store.conversation(self.key):
             return ""
         work = self.store.working(self.key,now)
-        if work and (any(isinstance(x,str) and x.strip() for x in work.get("unfinished",[]))
-                     or self.store.psyche(self.key,now)["mood"]["worry"]>=.22):
+        unfinished = any(isinstance(x,str) and x.strip() for x in work.get("unfinished") or [])
+        if unfinished or (str(work.get("topic") or "").strip() and self.store.psyche(self.key,now)["mood"]["worry"]>=.22):
             return "care_spark"
         last,count = self.db.execute("""SELECT MAX(started),COUNT(CASE WHEN started>=? THEN 1 END)
             FROM proactive_runs WHERE chat_key=? AND kind='solo_curiosity'""",(midnight(now),self.key)).fetchone()
@@ -92,6 +165,43 @@ class HeartScheduler:
         context = dict(挂念=work,最近对话=self.store.recent_transcript(self.key,limit=6))
         result = await self.providers.chat([dict(role="system",content=prompt),dict(role="user",content=dump(context))])
         return result.text,result.model
+
+    async def vent(self, now, pending=None):
+        pending = self.pending_vents(now) if pending is None else pending
+        if not pending:
+            return "", "", None
+        profile = self.persona
+        groups = [{"类型":r["kind"], "感受":VENT_SUMMARIES[r["kind"]], "次数":r["n"]} for r in pending]
+        count = sum(item["次数"] for item in groups)
+        emit("debounce", count=count, fragments=[item["感受"] for item in groups], ms=0)
+        emit("recall_and_gate", topic="群聊社交感受", pending_count=count,
+             latest_event_at=max(r["latest"] for r in pending))
+        prompt = (f"{profile.render_soul('owner')}\n你是{profile.bot_name}，这是一条给{profile.owner_title}的私聊。"
+                  "用 <inner_sense>几个字的场景标题</inner_sense> 开头，再用一个简短自然的气泡说说自己的感受。"
+                  "可以轻轻撒个娇、讨一点安慰，说完就停。不点名、不引述群消息，不要求对方替你出头、立即回复或证明在乎。")
+        brief = dump(groups)
+        started = perf_counter()
+        out = await self.providers.chat([dict(role="system",content=prompt), dict(role="user",content=brief)])
+        clean = strip_internal(out.text)
+        inner, body = unpack_reply(clean)
+        bubbles = split_bubbles(body, self_names=profile.self_names())
+        # Send one short thought even if the model produced several chat bubbles.
+        text = bubbles[0][:100].rstrip() if bubbles and not re.search(r"<skip\s*/?>",clean,re.I) else ""
+        inner = " ".join(inner.split())[:80]
+        emit("thought_decoded", inner_sense=inner, model=out.model, elapsed_ms=elapsed(started),
+             system_prompt=prompt, user_prompt=brief, visible_output=text, reasoning_excerpt="",
+             gateway_wait_ms=getattr(out,"gateway_wait_ms",None), output_tokens=getattr(out,"output_tokens",None))
+        return inner,text,out.model
+
+    def finish_vent(self, now, started, pending):
+        last_id = max(r["last_id"] for r in pending)
+        done = self.db.execute("""UPDATE group_affect_events SET vent_status='vented'
+            WHERE vent_status='pending' AND id<=? AND created BETWEEN ? AND ?
+            AND kind IN ('group_shushed','group_scolded','group_ignored')""", (last_id,started-VENT_LIFETIME,started)).rowcount
+        topic = f"刚在群里受了点小委屈，到小窗找{self.persona.owner_title}讨安慰"
+        self.db.execute("""UPDATE conversations SET working_state_json=json_set(working_state_json,
+            '$.topic',?,'$.topic_touched_at',?,'$.updated',?) WHERE chat_key=?""", (topic,now,now,self.key))
+        return done, topic
 
     async def research(self,now):
         p = self.persona
@@ -177,12 +287,13 @@ class HeartScheduler:
     async def tick(self):
         now = self.clock()
         with self.store.transaction():
-            reason = self.gate(now)
-            if reason:
-                return reason
+            kind = self.motive(now)
+            if kind != "group_vent":
+                reason = self.gate(now)
+                if reason:
+                    return reason
             if self.db.execute("SELECT 1 FROM proactive_runs WHERE chat_key=? AND status IN ('evaluating','executing')",(self.key,)).fetchone():
                 return "busy"
-            kind = self.motive(now)
             if not kind:
                 return "rest"
             rid = self.db.execute("INSERT INTO proactive_runs(chat_key,kind,status,started) VALUES(?,?,'evaluating',?)",
@@ -192,21 +303,40 @@ class HeartScheduler:
             return await self.execute_pulse(rid,kind,now)
 
     async def execute_pulse(self,rid,kind,now):
+        pending = None
         try:
-            raw,model = await (self.care(now) if kind=="care_spark" else self.research(now))
-            raw = strip_internal(raw)
-            inner,body = unpack_reply(raw)
-            inner = " ".join(inner.split())[:80] or ("公开阅读" if kind=="solo_curiosity" else "近期挂念")
-            emit("thought_decoded",inner_sense=inner, model=model, reading=self.last_read if kind=="solo_curiosity" else None)
-            bubbles = split_bubbles(body,self_names=self.persona.self_names())
-            if re.search(r"<skip\s*/?>",raw,re.I) or not bubbles or self.gate(self.clock()):
-                self.db.execute("UPDATE proactive_runs SET status='skipped',finished=?,model=? WHERE id=?",(self.clock(),model,rid))
-                emit("skipped",reason="<skip/>" if "<skip" in raw else "gate_or_empty")
+            if kind == "group_vent":
+                pending = self.pending_vents(now)
+                reason = self.vent_gate(self.clock(), pending)
+                if reason:
+                    self.db.execute("UPDATE proactive_runs SET status='skipped',finished=? WHERE id=?", (self.clock(),rid))
+                    emit("skipped",reason=reason)
+                    return "skipped"
+                inner,text,model = await self.vent(now, pending)
+                checked_at = self.clock()
+                live = self.pending_vents(checked_at)
+                gate = self.vent_gate(checked_at, live) or ("events_changed" if live != pending else "")
+            else:
+                raw,model = await (self.care(now) if kind=="care_spark" else self.research(now))
+                raw = strip_internal(raw)
+                inner,body = unpack_reply(raw)
+                inner = " ".join(inner.split())[:80] or ("公开阅读" if kind=="solo_curiosity" else "近期挂念")
+                emit("thought_decoded",inner_sense=inner, model=model, reading=self.last_read if kind=="solo_curiosity" else None)
+                bubbles = split_bubbles(body,self_names=self.persona.self_names())
+                text = " ".join(bubbles)
+                gate = "<skip/>" if re.search(r"<skip\s*/?>",raw,re.I) else self.gate(self.clock())
+            if not text or gate:
+                finished = self.clock()
+                with self.store.transaction():
+                    if pending and not gate:
+                        self.vent_retry_after(pending, failed_at=finished)
+                    self.db.execute("UPDATE proactive_runs SET status='skipped',finished=?,model=? WHERE id=?",(finished,model,rid))
+                emit("skipped",reason=gate or "empty")
                 return "skipped"
-            text = " ".join(bubbles)
             self.db.execute("UPDATE proactive_runs SET status='executing',model=? WHERE id=?",(model,rid))
             sending = perf_counter()
             status,ids = await self.send(self.key,[[{"type":"text","data":{"text":text}}]])
+            started = now
             now = self.clock()
             if status=="sent" and (len(ids)!=1 or not str(ids[0]).strip() or str(ids[0])=="0"):
                 status = "unknown"
@@ -217,12 +347,25 @@ class HeartScheduler:
                     self.db.execute("UPDATE messages SET delivery_status='sent',cold_status='proactive',inner_sense=? WHERE id=?",(inner,mid))
                     self.db.execute("UPDATE conversations SET last_bot_at=? WHERE chat_key=?",(now,self.key))
                     self.db.execute("INSERT INTO delivery_receipts VALUES(?,0,?)",(mid,str(ids[0])))
+                    if kind == "group_vent":
+                        count, topic = self.finish_vent(now, started, pending)
+                elif pending and status == "failed":
+                    self.vent_retry_after(pending, failed_at=now)
                 self.db.execute("UPDATE proactive_runs SET status=?,finished=?,mid=? WHERE id=?",(status,now,mid,rid))
             emit("delivered",mid=mid,bubbles=[text],delivery_status=status,receipts=len(ids),ms=elapsed(sending))
+            if kind == "group_vent" and status == "sent":
+                emit("hippocampus_done", status="working_updated", working_topic={"topic":topic}, vented_count=count)
             return status
         except Exception as exc:
-            self.db.execute("""UPDATE proactive_runs SET status=CASE status WHEN 'executing' THEN 'unknown' ELSE 'failed' END,
-                finished=? WHERE id=?""",(self.clock(),rid))
+            finished = self.clock()
+            with self.store.transaction():
+                row = self.db.execute("SELECT status FROM proactive_runs WHERE id=?", (rid,)).fetchone()
+                if row["status"] not in ("executing","evaluating"):
+                    return row["status"]
+                status = "unknown" if row["status"] == "executing" else "failed"
+                self.db.execute("UPDATE proactive_runs SET status=?,finished=? WHERE id=?", (status,finished,rid))
+                if pending and status == "failed":
+                    self.vent_retry_after(pending, failed_at=finished)
             emit("skipped",reason=type(exc).__name__)
             log.warning("主动脉搏未完成 (%s)",type(exc).__name__)
             return "error"

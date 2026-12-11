@@ -63,7 +63,7 @@ export function radar(mood){
   axes.forEach(([k,name],i)=>{const [x,y]=pts(99)[i];const t=label(s,x,y+9,name,{"text-anchor":"middle"});hint(t,name+" "+pct(mood[k]||0))})
   return s
 }
-export function wave(samples){
+export function wave(samples,labels=[]){
   const canvas=document.createElement("canvas")
   canvas.className="wave";canvas.setAttribute("role","img");canvas.setAttribute("aria-label","五维情绪事件波形")
   const peak=Math.max(.1,...samples.flatMap(m=>axes.map(([k])=>Math.abs(m[k]||0))))
@@ -84,7 +84,7 @@ export function wave(samples){
   const resize=new ResizeObserver(()=>{if(canvas.isConnected)draw();else resize.disconnect()})
   resize.observe(canvas);requestAnimationFrame(draw)
   canvas.onpointermove=e=>{const i=Math.max(0,Math.min(samples.length-1,Math.round(e.offsetX/canvas.clientWidth*(samples.length-1))))
-    if(samples[i])canvas.dataset.tip=axes.map(([k,n])=>n+" "+pct(samples[i][k]||0)).join(" · ")}
+    if(samples[i])canvas.dataset.tip=[labels[i],...axes.map(([k,n])=>n+" "+pct(samples[i][k]||0))].filter(Boolean).join(" · ")}
   return canvas
 }
 export function pipeline(states){

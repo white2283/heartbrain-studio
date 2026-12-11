@@ -153,6 +153,19 @@ async def verify():
                     await click('▷ 慢放重演')
                     await wait(has('结束回放'))
                     await click('结束回放')
+                    vent=run.bus.start('private:42','group_vent',run.clock())
+                    vent.emit('debounce',count=1,fragments=['在群里被要求安静'])
+                    vent.emit('recall_and_gate',pending_count=1,latest_event_at=run.clock()-190,topic='委屈倾诉')
+                    vent.emit('thought_decoded',inner_sense='想找熟人聊聊',visible_output='想和你待一小会',model='local-fixture')
+                    vent.emit('delivered',bubbles=['想和你待一小会'],delivery_status='sent',receipts=1)
+                    vent.emit('hippocampus_done',status='working_updated',vented_count=1,working_topic={'topic':'接住小窗话题'})
+                    await run.bus.flush()
+                    await click('委屈倾诉')
+                    await wait("document.querySelectorAll('.trace-row').length===1 && document.querySelector('.trace-row').textContent.includes('委屈倾诉')")
+                    await js("document.querySelector('.trace-row').click()")
+                    await click('五步全展开')
+                    await wait(has('接住小窗话题'))
+                    assert await js("document.querySelectorAll('.microscope .micro-block').length===5")
                     await click('仪表与统计')
                     await wait(has('每日 Token 消耗'))
                     await click('近 14 天')
@@ -195,6 +208,14 @@ async def verify():
                     await click('💾 保存并热更人设')
                     await wait(has('当前生效灵魂：合成星'))
                     await click('规则与限流')
+                    await wait(has('群聊委屈私聊倾诉开关'))
+                    await fill('[aria-label="触发倾诉的连续冷场次数"]', '3')
+                    await click('保存倾诉规则')
+                    await wait("document.querySelector('[aria-label=触发倾诉的连续冷场次数]').value==='3'")
+                    async with asyncio.timeout(5):
+                        while studio.settings.value.get('tuning',{}).get('vent_ignore_threshold')!=3:
+                            await asyncio.sleep(.05)
+                    assert studio.runtime.cfg['vent_ignore_threshold']==3
                     await wait(has('易重名唤醒词'))
                     await fill('[aria-label="易重名唤醒词"]', '合成词')
                     await click('保存唤醒与过滤规则')
@@ -219,7 +240,7 @@ async def verify():
                     assert studio.settings.value['persona']['nickname'] == '合成星'
                     assert studio.settings.value['tuning']['ambiguous_wake_words'] == ['合成词']
                     assert not errors and (not external), (errors, len(external))
-                    print('PASS: four-step onboarding, connection probes, six workspaces at 1440/390, native SSE, five-stage microscope, assembled prompts, waterfall, replay, charts, settings, owner memory, book, persona, policy, backup; JS exceptions=0 and external requests=0')
+                    print('PASS: four-step onboarding, connection probes, six workspaces at 1440/390, native SSE, filtered group vent trace and live policy, five-stage microscope, assembled prompts, waterfall, replay, charts, settings, owner memory, book, persona, policy, backup; JS exceptions=0 and external requests=0')
         finally:
             process.terminate()
             await asyncio.to_thread(process.wait, 10)

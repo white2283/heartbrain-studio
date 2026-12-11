@@ -2,13 +2,13 @@ import {mountConnections} from "./setup.js"
 import {shape,palette,stacked,stackColors,gauge,bars,horizontal,radar,wave,pipeline,axes} from "./charts.js"
 const $=s=>document.querySelector(s)
 const view=$("#view"),tabs={live:["实时思维流","LIVE TRACE"],analytics:["仪表与统计","ANALYTICS"],library:["记忆与书房","MEMORY LIBRARY"],persona:["灵魂与人设","PERSONA STUDIO"],policy:["规则与限流","POLICY & LIMITS"],control:["群控与保险箱","CONTROL VAULT"]}
-const types={private:"私聊",direct:"群点名",ambient:"群接话",care_spark:"牵挂问候",solo_curiosity:"独处阅读"}
+const types={private:"私聊",direct:"群点名",ambient:"群接话",care_spark:"牵挂问候",solo_curiosity:"独处阅读",group_vent:"委屈倾诉"}
 const kinds={preference:"偏好",fact:"事实",episode:"经历",contrast_case:"细节"}
 let desktop=null
 const store={tab:"live",rows:[],trace:null,selected:null,filter:"全部",traceLimit:20,traceQuery:"",days:7,step:null,kind:"全部",keyword:"",scope:"",inspect:"step",stageIdx:null,botName:"伙伴",ownerTitle:"主人",masked:localStorage.getItem("mask")!=="off",stealth:localStorage.getItem("stealth")!=="off"}
 const bName=()=>store.botName||"伙伴",oTitle=()=>store.ownerTitle||"主人"
 function syncMeta(meta){if(meta&&meta.bot_name){store.botName=meta.bot_name;store.ownerTitle=meta.owner_title||"主人";prefs()}}
-let frame=0,source,requestId=0,detailId=0,timer,toastTimer,analyticsAt=0,policyAt=0
+let frame=0,source,requestId=0,detailId=0,timer,toastTimer,analyticsAt=0,policyAt=0,analyticsDirty=false
 const el=(tag,cls="",txt)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(txt!=null)n.textContent=txt;return n}
 const wrap=(cls,...items)=>{const n=el("div",cls);n.append(...items.filter(x=>x!=null));return n}
 const text=(v="")=>store.masked?String(v??"").replace(/\d{5,12}/g,s=>"***"+s.slice(-3)):String(v??"")
@@ -53,6 +53,7 @@ function openStudio(){
   source.onerror=()=>{$("#connection").textContent="正在重连";api("traces").catch(()=>{})}
   source.onmessage=e=>{
     const p=JSON.parse(e.data)
+    if(store.tab==="analytics" && ["delivered","skipped","hippocampus_done","resync"].includes(p.stage))analyticsDirty=true
     if(store.tab!=="live")return
     if(p.stage==="resync"){load().catch(err=>toast(err.message));return}
     if(p.stage==="turn_start"){
@@ -111,6 +112,7 @@ function live(){
  const t=store.trace,all=t?.events||[],events=store.step===null?all:all.slice(0,store.step)
  const get=s=>events.find(e=>e.stage===s)?.data||{},deb=get("debounce"),gate=get("recall_and_gate"),thought=get("thought_decoded"),cold=get("hippocampus_done"),receipt=get("delivered"),media=get("media_storyboard")
  const latest=events.at(-1)?.stage,finished=events.some(e=>["delivered","skipped"].includes(e.stage)),skipped=events.some(e=>e.stage==="skipped")
+ const isVent=t?.track==="group_vent"
  const isGroup=t?.track==="direct"||t?.track==="ambient",hits=gate.hits||[],tools=events.filter(e=>e.stage==="tool_step")
  const usage=cold.token_usage||thought.token_usage||(store.step===null?t?.token_usage:null)
  const states=stages.map((_,i)=>{const seen=events.some(e=>order[e.stage]===i);return seen?(i===3&&skipped?"skipped":!finished&&i===order[latest]?"running":"done"):finished?"skipped":"waiting"})
@@ -118,11 +120,11 @@ function live(){
  const stageTimes=[deb.ms,gate.embed_ms,thought.elapsed_ms,receipt.ms,cold.ms]
  const voices=media.voices||[]
  const stageSubs=[
-   t?(deb.count||1)+" 条消息"+(voices.length?" · "+voices.length+" 段语音":"")+(media.count?" · "+media.count+" 张图":!voices.length?" · 纯文本":""):"等待入站",
+   isVent?(deb.count??"—")+" 条群情绪事件":t?(deb.count||1)+" 条消息"+(voices.length?" · "+voices.length+" 段语音":"")+(media.count?" · "+media.count+" 张图":!voices.length?" · 纯文本":""):"等待入站",
    isGroup?"滑窗 "+(gate.window??"—")+" 条 · "+(gate.hot?"热聊":"常态"):t?.track==="private"?"命中 "+hits.length+"/"+(gate.memory_total??hits.length)+" 记忆 · "+(gate.anchors||[]).length+" 锚点":gate.topic||gate.working_topic?.topic||"主动脉搏",
    thought.model?(thought.model.split("/").pop())+(tools.length?" · "+tools.length+" 工具":""):"等待推理",
    skipped?"静默拦截":receipt.bubbles?receipt.bubbles.length+" 气泡 · "+receipt.bubbles.join("").length+" 字":"等待投递",
-   states[4]==="done"?"结晶完成 · "+(cold.memory_ops||[]).length+" 记忆变更":states[4]==="running"?"后台整理中…":isGroup?"群隔离 · 印象 "+(gate.notes_pending??"—")+"/"+(gate.notes_threshold||24):"本轮跳过"
+   isVent?(cold.status==="working_updated"?"主人工作话题已更新":finished?"未写入工作话题":"等待投递回执"):states[4]==="done"?"结晶完成 · "+(cold.memory_ops||[]).length+" 记忆变更":states[4]==="running"?"后台整理中…":isGroup?"群隔离 · 印象 "+(gate.notes_pending??"—")+"/"+(gate.notes_threshold||24):"本轮跳过"
  ]
  const autoIdx=store.step!==null||!finished?Math.max(0,order[latest]??0):(store.stageIdx??0)
  const activeIdx=store.stageIdx!==null&&store.step===null?store.stageIdx:autoIdx
@@ -130,12 +132,15 @@ function live(){
    const b=el("button","stage "+states[i]+(store.inspect==="step"&&activeIdx===i?" selected":""))
    b.type="button"
    b.onclick=()=>{if(store.inspect==="step"&&activeIdx===i){store.inspect="off"}else{store.inspect="step";store.stageIdx=i};live()}
-   b.append(wrap("stage-top",el("small","",String(i+1).padStart(2,"0")+" · "+states[i].toUpperCase()),el("small","",stageTimes[i]!=null?ms(stageTimes[i]):states[i]==="skipped"&&i===4?"隔离":"")),el("b","",s),el("span","stage-sub",text(stageSubs[i])))
+   b.append(wrap("stage-top",el("small","",String(i+1).padStart(2,"0")+" · "+states[i].toUpperCase()),el("small","",stageTimes[i]!=null?ms(stageTimes[i]):states[i]==="skipped"&&i===4?"隔离":"")),el("b","",isVent&&i===4?"小窗话题衔接":s),el("span","stage-sub",text(stageSubs[i])))
    return b
  })
  const renderStep=(i)=>{
    const head=(num,title,badgeText)=>wrap("micro-head",sub("STAGE "+String(num).padStart(2,"0")+" · "+title),el("span","badge",badgeText))
    if(i===0){
+     if(isVent)return wrap("micro-block",head(1,"群聊情绪事件",states[0].toUpperCase()),
+       kv("待倾诉事件",(deb.count??gate.pending_count??"—")+" 条"),
+       ...(deb.fragments||[]).map(summary=>el("p","note",text(summary))))
      const frags=deb.fragments?.length?deb.fragments:gate.inbound_text?[gate.inbound_text]:[]
      const specs=(media.specs||[]).map((sp,idx)=>"#"+(idx+1)+" "+sp.mime+(sp.width?" · "+sp.width+"×"+sp.height+" px":"")+" · "+(sp.bytes/1024).toFixed(1)+" KB · "+(sp.animated?"动图关键帧故事板":"静态原图"))
      return wrap("micro-block",head(1,"感官入站与拆帧",states[0].toUpperCase()+" · "+(deb.ms!=null?ms(deb.ms):"即时")),
@@ -147,6 +152,9 @@ function live(){
        ...(specs.length?[sub("图像拆帧规格"),...specs.map(s=>el("small","",s))]:[]))
    }
    if(i===1){
+     if(isVent)return wrap("micro-block",head(2,"倾诉动机与门控",states[1].toUpperCase()),
+       kv("事件批次",(gate.pending_count??"—")+" 条"),kv("最新事件时间",gate.latest_event_at?stamp(gate.latest_event_at):"—"),
+       gate.topic?el("p","note",text(gate.topic)):null)
      if(isGroup){
        const imps=gate.impressions||[],tail=gate.transcript_tail||[]
        return wrap("micro-block",head(2,"群聊滑窗与相关性门控",states[1].toUpperCase()),
@@ -211,8 +219,15 @@ function live(){
        ...((receipt.bubbles||[]).map((b,idx)=>el("p","bubble","#"+(idx+1)+"  "+text(b)))),
        sh?.raw_body?fold("对比气泡切分与清洗前的正文",sh.raw_body):null)
    }
+   if(isVent){
+     const updated=cold.status==="working_updated"
+     return wrap("micro-block",head(5,"小窗话题衔接",states[4].toUpperCase()),
+       updated?kv("已倾诉事件",String(cold.vented_count??"—")):null,
+       updated?kv("主人工作话题",text(cold.working_topic?.topic||"")):el("p","note",finished?"本轮没有成功的倾诉回执，工作话题未更新。":"等待本轮投递回执。"),
+       updated?el("small","","下一条主人私聊会沿用这个话题，经海马体整理本轮互动。"):null)
+   }
    if(states[4]==="skipped"){
-     const why=isGroup?"🛡️ 群聊与私聊隔离生效：群聊回合严禁进入私聊海马体（防止群友发言污染"+oTitle()+"专属长期记忆、挂念话题与五维心绪）。\n📒 本群采用独立异步「群公开印象薄」：每累计满 "+(gate.notes_threshold||24)+" 条有效群消息自动提炼一次群友公开喜好（本轮时点累计："+(gate.notes_pending??"—")+" / "+(gate.notes_threshold||24)+" 条）。":
+     const why=isGroup?"🛡️ 群聊与私聊隔离生效：群聊回合严禁进入私聊海马体（保护"+oTitle()+"的长期记忆与私聊话题，群社交脉冲通过独立账本进入主人心境）。\n📒 本群采用独立异步「群公开印象薄」：每累计满 "+(gate.notes_threshold||24)+" 条有效群消息自动提炼一次群友公开喜好（本轮时点累计："+(gate.notes_pending??"—")+" / "+(gate.notes_threshold||24)+" 条）。":
        (t?.track==="care_spark"||t?.track==="solo_curiosity")?"💌 主动心跳回合（"+types[t.track]+"）："+bName()+"单向发出的问候或读书分享不立即改写记忆，等"+oTitle()+"回复后在下一轮私聊进入海马体结晶。":
        "⚡ 本轮为本地规则响应或未产生可结晶上下文，无需后台海马体冷环整理。"
      return wrap("micro-block",head(5,"海马体冷环结晶 · 跳过原因说明","SKIPPED"),el("p","note",why))
@@ -285,8 +300,14 @@ function live(){
    kv("工作话题",text(cold.working_topic?.topic)||"—"),kv("修复",cold.status?cold.repair_op?.action||"无":"—"),
    ...((cold.memory_ops||[]).map(op=>el("p","note","#"+op.id+" "+text(op.topic)+(op.supersedes?.length?" · 更替 #"+op.supersedes.join("、#"):"")))))
  if(cold.status)coldCard.append(kv("结晶状态",cold.status),el("small","",axes.map(([k,n])=>n+" "+pct(cold.mood_delta?.[k])).join(" · ")),el("p","compact",cold.appraisal?Object.entries(cold.appraisal).map(([k,v])=>k+" "+v).join(" · "):"本轮无 OCC 评价"))
- const filters=["全部","私聊","群开口","群静默","主动心跳"]
- const byCat=store.rows.filter(r=>store.filter==="全部"||store.filter===(r.track==="private"?"私聊":["direct","ambient"].includes(r.track)?r.outcome==="skipped"?"群静默":"群开口":"主动心跳"))
+ const filters=$("#trace-filters").content.firstElementChild.cloneNode(true)
+ for(const button of filters.querySelectorAll("[data-filter]")){
+   const key=button.dataset.filter
+   button.classList.toggle("active",store.filter===key)
+   button.setAttribute("aria-pressed",String(store.filter===key))
+   button.onclick=()=>{store.filter=key;live()}
+ }
+ const byCat=store.rows.filter(r=>store.filter==="全部"||store.filter===r.track||store.filter===(r.track==="private"?"私聊":["direct","ambient"].includes(r.track)?r.outcome==="skipped"?"群静默":"群开口":"主动心跳"))
  const searchInput=input("搜索发言人 / 对话内容 / 内心速记…");searchInput.value=store.traceQuery
  const listBox=wrap("trace-list"),countNote=el("small","")
  const renderHistoryRows=()=>{
@@ -313,7 +334,7 @@ function live(){
  const limitBtn=btn(store.traceLimit===20?"展开更多 (最多 240 条)":"收起为最近 20 条",()=>{store.traceLimit=store.traceLimit===20?240:20;live()})
  const followBtn=btn(store.selected?"回到自动跟随最新":"● 自动跟随最新",()=>{clearInterval(timer);store.step=null;store.selected=null;return load()},!store.selected?"active":"")
  const historyCard=card("最近对话思考记录",
-   wrap("trace-bar",wrap("chips",...filters.map(f=>btn(f,()=>{store.filter=f;live()},f===store.filter?"active":""))),searchInput,limitBtn,followBtn),
+   wrap("trace-bar",filters,searchInput,limitBtn,followBtn),
    listBox,countNote)
  const strip=wrap("timeline"),max=Math.max(1,...byCat.map(r=>r.elapsed_ms))
  for(const r of [...byCat].reverse()){
@@ -389,8 +410,17 @@ function statistics(d){
  card("24 小时活跃度",el("p","legend","北京时间 · "+qTxt+" · 绿色标出峰值"),bars(hr.map((n,i)=>({label:String(i).padStart(2,"0"),n})),["n"],["来信"],{quiet:d.quiet?.enabled!==false})),
  card("响应耗时分布",wrap("row",el("span","badge","P50  "+ms(d.latency.p50)),el("span","badge","P90  "+ms(d.latency.p90))),bars(d.latency.bins.map((n,i)=>({n,label:["<2s","2–3.5s","3.5–5s",">5s"][i]})),["n"],["回合"])),
  card("能力调用",horizontal(Object.entries(d.capabilities).map(([k,n])=>({label:{vision:"多模态识图",voice:"免费语音听写",web:"联网检索",memory:"长期记忆命中",cold:"海马体结晶"}[k]||k,values:[n]}))," 次")),
- card("五维心理状态",Object.keys(d.psyche).length?radar(d.psyche):empty("尚无心理状态")),card("近期情感波动",d.trend.length?wave(d.trend.map(e=>e.levels)):empty("所选周期暂无情感事件"),el("small","","愉悦 / 亲近 / 好奇 / 释然 / 牵挂")))
- view.replaceChildren(wrap("stack",days,gauges,tokenSection(d.tokens,d.engine),charts));clearInterval(timer);timer=setInterval(()=>{drawQuota();if(Date.now()-analyticsAt>30000)load().catch(e=>toast(e.message))},1000)
+ card("五维心理状态",Object.keys(d.psyche).length?radar(d.psyche):empty("尚无心理状态")),card("近期情感波动",d.trend.length?wave(d.trend.map(e=>e.levels),d.trend.map(e=>(e.source==="group"?"群聊":"私聊")+" · "+stamp(e.at))):empty("所选周期暂无情感事件"),el("small","","愉悦 / 亲近 / 好奇 / 释然 / 牵挂")))
+ view.replaceChildren(wrap("stack",days,gauges,tokenSection(d.tokens,d.engine),charts))
+ clearInterval(timer)
+ let refreshing=false
+ timer=setInterval(async()=>{
+   drawQuota()
+   const age=Date.now()-analyticsAt
+   if(refreshing||age<(analyticsDirty?2000:10000))return
+   refreshing=true;analyticsDirty=false
+   try{await load()}catch(e){toast(e.message)}finally{refreshing=false}
+ },1000)
 }
 function input(ph,type="text"){const n=el("input");n.placeholder=ph;n.setAttribute("aria-label",ph);n.type=type;return n}
 async function act(path,method,data){await api(path,method,data);toast("已保存");await load()}
@@ -719,14 +749,22 @@ function policyView(d){
    wrap("row",btn("保存唤醒与过滤规则",()=>saveKeys(k3),"primary")))
  const k4=["quiet_hours_enabled","quiet_start","quiet_end","heart_daily_limit","heart_cooldown_s","heart_quiet_after_chat_s","debounce_ms"]
  const c4Card=card("四、深夜免打扰与私聊主动关怀",
-   boolField("quiet_hours_enabled","启用深夜免打扰安静窗","开启后，在下方起止时段内不主动在群里插话，也不向"+oTitle()+"发主动问候或读书分享。"),
+   boolField("quiet_hours_enabled","启用深夜免打扰安静窗","开启后，群内主动接话和向"+oTitle()+"发出的主动问候、读书分享、委屈倾诉都遵守这个时段。"),
    timeRangeField(),
-   numField("heart_daily_limit","每日私聊主动问候/读书分享上限","次",0,10,"每天最多主动私聊找"+oTitle()+"几次；设为 0 则完全关闭私聊主动打扰。",null,[["关闭(0)",0],["2次(默认)",2],["4次",4]]),
+   numField("heart_daily_limit","每日私聊主动问候/读书分享上限","次",0,10,"每天最多主动私聊找"+oTitle()+"几次。设为 0 时关闭主动问候和读书分享。",null,[["关闭(0)",0],["2次(默认)",2],["4次",4]]),
    numField("heart_cooldown_s","两次私聊主动分享最短间隔","秒",300,86400,"两次主动关怀或独处读书分享之间至少相隔多久。",fmtSec,[["2小时",7200],["4小时(默认)",14400],["6小时",21600]]),
    numField("heart_quiet_after_chat_s","私聊结束后留白安静时长","秒",60,43200,"刚和"+oTitle()+"聊完天后的留白期，避免刚聊完又发主动消息。",fmtSec,[["30分钟",1800],["1小时(默认)",3600],["2小时",7200]]),
    numField("debounce_ms","连发消息合并防抖等待","毫秒",5,15000,oTitle()+"分多行连续打字时，等待多少毫秒聚拢成同一轮再回复（同时作用于私聊与群点名）。",v=>(v/1000).toFixed(2)+" 秒",[["1.0秒",1000],["1.8秒(默认)",1800],["3.0秒",3000]]),
    wrap("row",btn("保存作息与关怀规则",()=>saveKeys(k4),"primary")))
- view.replaceChildren(wrap("stack",monitorCard,wrap("grid",c1Card,c2Card,c3Card,c4Card)))
+ const ventKeys=["group_vent_enabled","group_vent_daily_limit","group_vent_cooldown_s","vent_ignore_threshold","ignore_msg_window"]
+ const ventCard=card("群聊情绪与小窗倾诉",
+   boolField("group_vent_enabled","群聊委屈私聊倾诉开关","群里受了委屈时，允许向"+oTitle()+"发一条简短私聊。"),
+   numField("group_vent_daily_limit","每日委屈倾诉上限（次）","次",0,10,"设为 0 可暂停主动倾诉。"),
+   numField("group_vent_cooldown_s","委屈倾诉最小间隔（秒）","秒",600,86400,"上一条倾诉须先收到"+oTitle()+"回复。",fmtSec),
+   numField("vent_ignore_threshold","触发倾诉的连续冷场次数","次",1,10,"在最近 12 小时内累计待处理的冷场事件。"),
+   numField("ignore_msg_window","判定插话冷场的群消息条数","条",3,30,"主动插话后按未回应的群消息数记录冷场。"),
+   wrap("row",btn("保存倾诉规则",()=>saveKeys(ventKeys),"primary")))
+ view.replaceChildren(wrap("stack",monitorCard,wrap("grid",c1Card,c2Card,c3Card,c4Card,ventCard)))
  clearInterval(timer);timer=setInterval(()=>{renderCooldowns();if(Date.now()-policyAt>30000)load().catch(()=>{})},1000)
 }
 function control(d){

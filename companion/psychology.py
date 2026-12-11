@@ -5,8 +5,8 @@ from dataclasses import asdict
 from .models import Appraisal
 
 
-HALF_HOURS = dict(joy=3, warmth=12, curiosity=4, worry=6, irritation=3,
-                  hurt=8, guilt=6, embarrassment=2.5, relief=4, disengagement=5)
+HALF_HOURS = dict(joy=8.0, warmth=24.0, curiosity=8.0, worry=8.0, irritation=3.0,
+                  hurt=10.0, guilt=6.0, embarrassment=4.0, relief=6.0, disengagement=5.0)
 BASE = dict(closeness=.55, trust=.65, felt_understood=.55, psychological_safety=.65,
             repair_debt=0., boundary_tension=0.)
 
@@ -46,12 +46,15 @@ def emotions(a: Appraisal, *, confirmed_misread=False, prior_worry=0.0):
     return {k: round(clip(v*a.relevance), 5) for k, v in levels.items()}
 
 
-def mood(episodes, now):
+def mood(episodes, now, scale=1.0):
+    """Scale multiplies every half-life; pulse strength at the event time stays fixed."""
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError("半衰期倍率须为正有限数")
     result = dict.fromkeys(HALF_HOURS, 0.)
     for when, levels in episodes:
         hours = max(0., now-when)/3600
         for k, half in HALF_HOURS.items():
-            result[k] += min(.40, levels.get(k, 0.)) * 2**(-hours/half)
+            result[k] += min(.40, levels.get(k, 0.)) * 2**(-hours/(half*scale))
     return {k: min(1., v) for k, v in result.items()}
 
 
@@ -79,7 +82,7 @@ def intrinsic(now, last_contact, m, r, utc_offset=8):
                 autonomy=clip(.7-.25*r["boundary_tension"]), hunger=hunger)
 
 
-def translate_felt_sense(m, r, needs, *, casual=False):
+def translate_felt_sense(m, r, needs, *, casual=False, gap_hours=0.0):
     if r["repair_debt"] > 0:
         return "唔，刚才听岔啦，我心里还有点不好意思。"
     if r["boundary_tension"] >= .1:
@@ -90,6 +93,16 @@ def translate_felt_sense(m, r, needs, *, casual=False):
         return "呼，这下我心里也踏实一点啦。"
     if casual and needs["hunger"] > .98 and m["worry"] < .1:
         return "唔，听得我也想尝一小口了。"
+    if m.get("hurt", 0) >= .16 or m.get("embarrassment", 0) >= .18:
+        return "刚才在热闹的地方受了点小冷落或小委屈，这会儿心里软软的有点想撒个娇。"
+    if gap_hours >= 24 and r["closeness"] >= .56:
+        return "好久没在私底下单独聊聊天啦，一见到对方心里就有点雀跃和想念。"
+    if m.get("joy", 0) >= .22:
+        return "心情亮晶晶的，说话都想带着点轻快的小尾音。"
+    if m.get("warmth", 0) >= .22 or r["closeness"] >= .68:
+        return "心里暖融融的很安心，想温柔亲近地陪着对方说话。"
+    if m.get("curiosity", 0) >= .24 or needs.get("curiosity_drive", 0) >= .64:
+        return "对眼前聊到的新鲜事充满好奇，想顺着多听听细节。"
     return ""
 
 

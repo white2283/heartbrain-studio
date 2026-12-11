@@ -20,12 +20,28 @@ from .skills import drawing_requested,SkillTurn
 PRIVATE_COMMANDS = {"/console","/status","/reset","/model","/help","/帮助","/?","/group","/群","/bot","/friend","/好友","/memory","/记忆"}
 LINK_PATTERN = re.compile(r"https?://\S+|www\.[a-z0-9.-]+\.[a-z]{2,}\S*|b23\.tv/\S+",re.I)
 LOW_INFO = re.compile(r"(?:哈|呵|嘿|嘻|嗯|哦|噢|啊|额|呃|唔|诶|欸|233+|666+|hh+|lol|ok)+",re.I)
+# Only these coarse categories leave the group via the affect table.
+GROUP_AFFECT = {
+    "owner_warmth": ({"joy": .16, "warmth": .20}, "", 180),
+    "group_loved": ({"joy": .14, "warmth": .12, "curiosity": .10}, "", 180),
+    "group_shushed": ({"embarrassment": .28, "worry": .22, "hurt": .14}, "在群里搭话被嫌吵要求安静", 120),
+    "group_scolded": ({"hurt": .32, "worry": .24, "embarrassment": .22}, "在群里挨凶被怼了", 120),
+    "group_ignored": ({"embarrassment": .22, "worry": .16}, "在群里主动接话结果没人搭理冷场了", 0),
+}
+PRAISE_WORDS = r"可爱|聪明|厉害|贴贴|摸摸|抱抱|喜欢你|真棒|真乖|棒棒|好乖"
+PRAISE = re.compile(PRAISE_WORDS)
+NEGATED_PRAISE = re.compile(r"(?:不|没|算不上|谈不上|哪有)(?:是|够|怎么|那么|这么|太|很|想|要|真的|特别|觉得){0,3}(?:" + PRAISE_WORDS + r")")
+SCOLD = re.compile(r"闭嘴|滚(?:蛋|开|出去|远点|一边去|一边儿去)|滚(?=$|[\s，。？！、,.!?啊呀吧啦])|智障|傻逼|有病(?!历|因)|烦死|吵死|垃圾(?!桶|分类|回收|处理|收集)|废物|蠢货|白痴")
+DIRECT_ACK = re.compile(r"你(?:刚才|刚刚|刚)(?:说|提到|问|发|推荐)的|我(?:明白|懂)你刚才的意思")
+FOLLOWUP = re.compile(r"\bdirect_followup\b|承接对话|斗图互动", re.I)
+
 SPACE_PHRASE = re.compile(
     r"(?:请|麻烦|拜托)?(?:你)?(?:"
     r"(?:别|不要)(?:再)?插嘴(?:了)?|"
     r"不是(?:在)?(?:和|跟|对)你(?:说|讲话)(?:的|话)?|"
     r"没(?:在)?(?:和|跟|对)你(?:说|讲话)(?:话)?|"
     r"先(?:歇着|休息|安静|闭嘴)(?:会儿|一下)?|"
+    r"(?:先)?(?:闭麦|安静点|安静一下)|(?:别|不要)(?:再)?吵(?:了)?|"
     r"(?:太|真|好)?(?:话痨|吵|啰嗦)(?:了)?)(?:吧|啊|呀|哦|啦)?"
 )
 AMBIENT = (
@@ -124,10 +140,65 @@ class GroupChat:
         self.ambient_chain=defaultdict(int)
         self.ambient_rest_until={}
         self.last_ambient_at={}
+        self.pending_chime={}
+        self.evaluating_chimes=set()
         self.link_actor_until={}
         self.member_names={}
         self.skip_trace_at={}
         self.closed=False
+
+    def record_affect(self, key, kind, now):
+        levels, summary, throttle = GROUP_AFFECT[kind]
+        if throttle and self.db.execute(
+            "SELECT 1 FROM group_affect_events WHERE chat_key=? AND kind=? AND created>? LIMIT 1",
+            (key, kind, now - throttle),
+        ).fetchone():
+            return
+        self.s.record_group_affect(key, kind, levels, now, summary, vent_pending=bool(summary))
+
+    def observe_chime(self, key, addressed, now):
+        pending = self.pending_chime.get(key)
+        if pending is None:
+            return
+        age = now - pending["at"]
+        if addressed and age <= 600:
+            del self.pending_chime[key]
+            return
+        stale = age > 900 and pending["msgs"] >= 2 and not in_quiet_hours(self.app.cfg, now)
+        pending["msgs"] += 1
+        if stale:
+            self.record_affect(key, "group_ignored", now)
+            del self.pending_chime[key]
+        elif pending["msgs"] >= int(self.app.cfg.get("ignore_msg_window", 8)):
+            pending.setdefault("due_at", now)
+
+    def settle_ignored(self, key):
+        pending = self.pending_chime.get(key)
+        if pending and "due_at" in pending:
+            self.record_affect(key, "group_ignored", pending["due_at"])
+            del self.pending_chime[key]
+
+    def settle_if_idle(self, key):
+        # The existing relevance pass can still classify the threshold message as a reply.
+        if key not in self.timers and key not in self.evaluating_chimes:
+            self.settle_ignored(key)
+
+    def observe_social(self, key, actor, text, addressed, poke, targets_other, now):
+        """Return True when a request for space or a targeted scolding calls for silence."""
+        if not poke and (addressed or not targets_other) and requests_space(text, self.app.cfg.get("wake_words") or self.app.persona.suggested_wake_words()):
+            self.record_affect(key, "group_shushed", now)
+            return True
+        if SCOLD.search(text):
+            if addressed or (not targets_other and self.spoke_within(key, now, 45)):
+                self.record_affect(key, "group_scolded", now)
+                return True
+            return False
+        if self.app.owner and actor == str(self.app.owner):
+            if addressed:
+                self.record_affect(key, "owner_warmth", now)
+        elif poke or (addressed and PRAISE.search(text) and not NEGATED_PRAISE.search(text)):
+            self.record_affect(key, "group_loved", now)
+        return False
 
     def is_wake_call(self,key,text):
         src=text or ""
@@ -245,8 +316,11 @@ class GroupChat:
         window=self.app.cfg.get("sticker_banter_s",180)
         if window<=0:
             return False
+        return self.spoke_within(key, self.clock(), window)
+
+    def spoke_within(self, key, now, window):
         conv=self.db.execute("SELECT last_bot_at FROM conversations WHERE chat_key=?",(key,)).fetchone()
-        return bool(conv and conv[0] is not None and 0<=self.clock()-conv[0]<=window)
+        return bool(conv and conv[0] is not None and 0<=now-conv[0]<=window)
 
     def ambient_system_prompt(self,key):
         p=self.app.persona
@@ -335,6 +409,7 @@ class GroupChat:
 
     def close(self):
         self.closed=True
+        self.pending_chime.clear()
         for timer in self.timers.values():
             timer.cancel()
         self.timers.clear()
@@ -405,6 +480,12 @@ class GroupChat:
         self.timers[key]=loop.call_later(wait,self.launch,key,self.generation[key])
 
     async def handle(self,key,event):
+        try:
+            await self._handle(key,event)
+        finally:
+            self.settle_if_idle(key)
+
+    async def _handle(self,key,event):
         if event.get("notice_type")=="group_recall":
             qq=str(event.get("message_id",""))
             self.interrupt(key,recall=True)
@@ -474,16 +555,19 @@ class GroupChat:
             return
         if cmd in PRIVATE_COMMANDS or re.search(r"(?:帮我|给我|请你)?(?:设置提醒|提醒我|给我定个闹钟)",effective_text):
             return
-        if not poke and requests_space(effective_text,self.app.cfg.get("wake_words") or self.app.persona.suggested_wake_words()):
+        ref_bot=self.s.group_receipt(key,ref)
+        ref_other=ref is not None and not ref_bot
+        addressed=at or poke or ref_bot or self.is_wake_call(key,effective_text)
+        now = self.clock()
+        acknowledged = addressed or (not at_other and not ref_other and DIRECT_ACK.search(effective_text))
+        self.observe_chime(key, acknowledged, now)
+        if self.observe_social(key, actor, effective_text, addressed, poke, at_other or ref_other, now):
             yld=self.app.cfg.get("yield_seconds",180)
             if yld>0:
                 self.yield_until[key]=self.clock()+yld
             self.interrupt(key,clear_candidate=True)
             return
         self.maybe_schedule_notes(key)
-        ref_bot=self.s.group_receipt(key,ref)
-        ref_other=ref is not None and not ref_bot
-        addressed=at or poke or ref_bot or self.is_wake_call(key,effective_text)
         if self.actor_blocked(key,actor):
             rem=max(1,round(self.actor_mute_until[key].get(actor,0)-self.clock()))
             self.emit_rule_skip(
@@ -594,24 +678,32 @@ class GroupChat:
         if self.closed:
             return
         async with self.app.locks[key]:
-            if self.closed or generation!=self.generation[key] or not self.ambient_ready(key):
-                return
-            row=self.db.execute("SELECT mid,actor_id FROM group_window WHERE chat_key=? AND recalled=0 ORDER BY mid DESC LIMIT 1",(key,)).fetchone()
-            if not row or self.actor_blocked(key,row[1]):
-                return
-            latest,latest_actor=row[0],row[1]
-            last_eval=self.db.execute("SELECT cursor FROM group_activity WHERE chat_key=? AND kind='evaluate' ORDER BY rowid DESC LIMIT 1",(key,)).fetchone()
-            prev_cursor=last_eval[0] if last_eval else 0
-            trace=self.app.bus.start(key,"ambient",self.clock(),self.candidate_since.get(key))
-            with trace.scope():
-                rows_since=self.db.execute("""SELECT m.content FROM group_window g JOIN messages m ON m.id=g.mid
-                    WHERE g.chat_key=? AND g.mid>? AND g.recalled=0 ORDER BY g.mid DESC LIMIT 5""",(key,prev_cursor)).fetchall()
-                emit("debounce", count=self.db.execute("SELECT count(*) FROM group_window WHERE chat_key=? AND mid>? AND recalled=0",(key,prev_cursor)).fetchone()[0],
-                     ms=elapsed(trace.start), window_ms=self.app.cfg.get("ambient_wait_ms",3000),
-                     fragments=[r[0][:240] for r in reversed(rows_since)])
-                await self.evaluate(key,generation,latest,latest_actor,prev_cursor)
-                if not trace.finished:
-                    emit("skipped",reason="recalled_or_filtered")
+            self.evaluating_chimes.add(key)
+            try:
+                await self._judge_chime(key,generation)
+            finally:
+                self.evaluating_chimes.discard(key)
+                self.settle_if_idle(key)
+
+    async def _judge_chime(self,key,generation):
+        if self.closed or generation!=self.generation[key] or not self.ambient_ready(key):
+            return
+        row=self.db.execute("SELECT mid,actor_id FROM group_window WHERE chat_key=? AND recalled=0 ORDER BY mid DESC LIMIT 1",(key,)).fetchone()
+        if not row or self.actor_blocked(key,row[1]):
+            return
+        latest,latest_actor=row[0],row[1]
+        last_eval=self.db.execute("SELECT cursor FROM group_activity WHERE chat_key=? AND kind='evaluate' ORDER BY rowid DESC LIMIT 1",(key,)).fetchone()
+        prev_cursor=last_eval[0] if last_eval else 0
+        trace=self.app.bus.start(key,"ambient",self.clock(),self.candidate_since.get(key))
+        with trace.scope():
+            rows_since=self.db.execute("""SELECT m.content FROM group_window g JOIN messages m ON m.id=g.mid
+                WHERE g.chat_key=? AND g.mid>? AND g.recalled=0 ORDER BY g.mid DESC LIMIT 5""",(key,prev_cursor)).fetchall()
+            emit("debounce", count=self.db.execute("SELECT count(*) FROM group_window WHERE chat_key=? AND mid>? AND recalled=0",(key,prev_cursor)).fetchone()[0],
+                 ms=elapsed(trace.start), window_ms=self.app.cfg.get("ambient_wait_ms",3000),
+                 fragments=[r[0][:240] for r in reversed(rows_since)])
+            await self.evaluate(key,generation,latest,latest_actor,prev_cursor)
+            if not trace.finished:
+                emit("skipped",reason="recalled_or_filtered")
 
     def trace_gate(self,key,transcript=None):
         now=self.clock()
@@ -687,7 +779,8 @@ class GroupChat:
         bubbles=self.bubbles(body)
         if not bubbles or sum(len(b) for b in bubbles)>90:
             return
-        await self.deliver(key,bubbles,[],None,out.model,"ambient",trigger_actor=latest_actor)
+        await self.deliver(key,bubbles,[],None,out.model,"ambient",trigger_actor=latest_actor,
+                           followup=bool(FOLLOWUP.search(inner)))
 
     @staticmethod
     def trace_output(out,scene,body,summary,*,requested_model="",sys_prompt="",user_prompt="",tools_enabled=(),msg_blocks=0):
@@ -859,7 +952,7 @@ class GroupChat:
             model="local:recall"
         await self.deliver(key,bubbles,items,ctx,model,"direct")
 
-    async def deliver(self,key,bubbles,items,ctx,model,track,*,trigger_actor=None):
+    async def deliver(self,key,bubbles,items,ctx,model,track,*,trigger_actor=None,followup=False):
         if not self.app.allowed(key) or any(self.actor_blocked(key,i.actor) for i in items):
             if ctx and ctx.job:
                 self.db.execute("UPDATE drawing_jobs SET status='cancelled',image=NULL WHERE id=? AND chat_key=?", (ctx.job,key))
@@ -890,6 +983,14 @@ class GroupChat:
                     self.mark(key,"chime")
         if ids:
             actors={i.actor for i in items} if items else ({trigger_actor} if trigger_actor else set())
+            delivered_at = self.clock()
+            if track == "ambient" and not followup:
+                self.settle_ignored(key)
+                self.pending_chime[key] = {"at": delivered_at, "msgs": 0}
+            else:
+                self.pending_chime.pop(key, None)
+            if self.app.owner and str(self.app.owner) in actors:
+                self.record_affect(key, "owner_warmth", delivered_at)
             self.note_bot_reply(key,actors,track)
         emit("delivered",mid=mid,bubbles=visible,model=model,delivery_status=status,receipts=len(ids),ms=elapsed(sending))
         if self.app.observed:

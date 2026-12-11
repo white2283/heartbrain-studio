@@ -127,7 +127,7 @@ class DataTests(unittest.TestCase):
         self.assertEqual(self.store.psyche(key, 10)["mood"]["relief"], 0)
         worry = self.store.psyche(key, 11)["mood"]["worry"]
         self.assertGreater(worry, 0)
-        self.assertAlmostEqual(self.store.psyche(key, 11+6*3600)["mood"]["worry"], worry/2)
+        self.assertAlmostEqual(self.store.psyche(key, 11+8*3600)["mood"]["worry"], worry/2)
         with self.store.transaction():
             mid = self.store.manual_source(key, 12)
             self.store.remember_episode(key, mid, 12, good)

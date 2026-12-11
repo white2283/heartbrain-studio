@@ -232,6 +232,7 @@ class CompanionApp:
             self._unpaused.set()
         self.cfg, self.s, self.providers, self.clock = cfg, store, providers, clock
         self.owner = str(cfg["owner_qq"])
+        store.owner_key = "private:" + self.owner if self.owner else ""
         saved = store.db.execute("SELECT value FROM settings WHERE name='chat_model'").fetchone()
         if saved and not desktop:
             try:

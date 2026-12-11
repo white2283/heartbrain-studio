@@ -217,10 +217,14 @@ class Mind:
         async with self.locks[key]:
             start, now = perf_counter(),self.clock()
             s = self.store
-            if not s.conversation(key):
+            conv = s.conversation(key)
+            if conv is None:
                 s.connect(key,key)
+                conv = s.conversation(key)
+            prior_last_user_at = conv["last_user_at"]
+            gap_hours = 0.0 if prior_last_user_at is None else max(0.0, (now-prior_last_user_at)/3600)
             if owner is None:
-                owner = s.conversation(key)["profile_id"] == self.owner_profile_id
+                owner = conv["profile_id"] == self.owner_profile_id
             history = s.recent_transcript(key)
             parent = s.receive(key,text,now,qq_id,fragments=fragments)
             p = self.persona
@@ -251,7 +255,8 @@ class Mind:
             psyche = s.psyche(key,now)
             top = anchors[0].name
             casual = top=="馋嘴" and all(a.name not in ("吐槽细节","让人说完","认错带玩笑") for a in anchors)
-            felt = translate_felt_sense(psyche["mood"],psyche["relationship"],psyche["needs"],casual=casual)
+            felt = translate_felt_sense(psyche["mood"],psyche["relationship"],psyche["needs"],
+                                        casual=casual, gap_hours=gap_hours)
             if felt:
                 whispers.append(felt)
             previous = s.last_visible_reply(key)

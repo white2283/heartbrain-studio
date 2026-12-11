@@ -37,6 +37,12 @@ POLICY_SPEC = {
     "heart_cooldown_s": (14400, "int", 300, 86400),
     "heart_quiet_after_chat_s": (3600, "int", 60, 43200),
     "debounce_ms": (1800, "int", 5, 15000),
+    # 5. 群聊情绪与小窗倾诉
+    "group_vent_enabled": (True, "bool", None, None),
+    "group_vent_daily_limit": (2, "int", 0, 10),
+    "group_vent_cooldown_s": (7200, "int", 600, 86400),
+    "vent_ignore_threshold": (2, "int", 1, 10),
+    "ignore_msg_window": (8, "int", 3, 30),
 }
 
 POLICY_DEFAULTS = {
@@ -83,7 +89,10 @@ def coerce_field(key, raw):
     if kind == "int":
         if isinstance(raw, bool) or raw is None or str(raw).strip() == "":
             raise ValueError(f"{key} 须为整数")
-        val = int(float(str(raw).strip()))
+        value = float(str(raw).strip())
+        if not value.is_integer():
+            raise ValueError(f"{key} 须为整数")
+        val = int(value)
         if not (lo <= val <= hi):
             raise ValueError(f"{key} 超出允许范围（{lo}～{hi}）")
         return val

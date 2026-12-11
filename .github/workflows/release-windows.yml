@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 发行标签，例如 v1.0.0
+        description: 发行标签，例如 v1.1.0
         required: true
         type: string
 permissions:

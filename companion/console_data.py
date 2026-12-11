@@ -93,8 +93,16 @@ def analytics(app,days,engine):
     rel=psyche.get("relationship",{})
     mood=psyche.get("mood",{})
     updated=db.execute("SELECT updated FROM psychology_state WHERE profile_id=?",(key,)).fetchone()
-    trend=[dict(at=at,levels=json.loads(payload)["levels"]) for at,payload in db.execute(
-        "SELECT created,payload FROM episodes WHERE chat_key=? AND valid=1 AND created BETWEEN ? AND ? ORDER BY created,message_id",(key,since,now))]
+    trend=[]
+    if psyche:
+        rows=db.execute("""SELECT created,source,levels FROM (
+            SELECT created, 'private' AS source, message_id AS seq, json_extract(payload,'$.levels') AS levels
+            FROM episodes WHERE chat_key=? AND valid=1 AND created BETWEEN ? AND ?
+            UNION ALL
+            SELECT created, 'group' AS source, id AS seq, levels_json AS levels
+            FROM group_affect_events WHERE created BETWEEN ? AND ?
+        ) ORDER BY created DESC, source DESC, seq DESC LIMIT 240""",(key,since,now,since,now))
+        trend=[dict(at=at,source=source,levels=json.loads(levels)) for at,source,levels in rows][::-1]
     groups=rooms(app)
     last=db.execute("""SELECT chat_key FROM group_activity ORDER BY at DESC,rowid DESC LIMIT 1""").fetchone()
     active=next((g for g in groups if last and "group:"+g["id"]==last[0]),groups[0] if groups else None)
@@ -106,7 +114,7 @@ def analytics(app,days,engine):
                                         ambient_max=app.cfg.get("ambient_daily_limit",100))),
                 quiet=dict(enabled=bool(app.cfg.get("quiet_hours_enabled",True)),start=app.cfg.get("quiet_start","00:30"),end=app.cfg.get("quiet_end","08:00")),
                 daily=[dict(day=d,**v) for d,v in daily.items()],hourly=hour,latency=dict(bins=bins,p50=percentile(.5),
-                p90=percentile(.9),samples=total),capabilities=caps,psyche=mood,trend=trend[-240:],
+                p90=percentile(.9),samples=total),capabilities=caps,psyche=mood,trend=trend,
                 psyche_updated=updated[0] if updated else None,persona_meta=persona_meta(app))
 
 

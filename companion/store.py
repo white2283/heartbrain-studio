@@ -84,6 +84,13 @@ CREATE TABLE IF NOT EXISTS group_window(chat_key TEXT,qq_message_id TEXT,mid INT
 CREATE TABLE IF NOT EXISTS group_activity(chat_key TEXT,kind TEXT,actor TEXT,at REAL,cursor INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS group_activity_time ON group_activity(chat_key,kind,at);
 CREATE TABLE IF NOT EXISTS group_notes(id INTEGER PRIMARY KEY,chat_key TEXT NOT NULL CHECK(chat_key LIKE 'group:%'),topic TEXT NOT NULL,note TEXT NOT NULL,updated REAL NOT NULL,UNIQUE(chat_key,topic));
+CREATE TABLE IF NOT EXISTS group_affect_events(
+ id INTEGER PRIMARY KEY,
+ chat_key TEXT NOT NULL CHECK(chat_key LIKE 'group:%'),
+ kind TEXT NOT NULL CHECK(kind IN ('owner_warmth','group_loved','group_ignored','group_shushed','group_scolded')),
+ levels_json TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', created REAL NOT NULL,
+ vent_status TEXT NOT NULL DEFAULT 'none' CHECK(vent_status IN ('none','pending','vented','expired')));
+CREATE INDEX IF NOT EXISTS group_affect_time ON group_affect_events(created DESC,vent_status);
 CREATE INDEX IF NOT EXISTS group_notes_room ON group_notes(chat_key,updated DESC);
 """ + INBOUND_SCHEMA
 
@@ -117,6 +124,7 @@ def cosine(query, blob):
 class CompanionStore:
     def __init__(self, path):
         self.path = path
+        self.owner_key = ""
         self.bot_name = "阿獭"
         self.owner_title = "主人"
         self.db = sqlite3.connect(path, isolation_level=None)
@@ -147,7 +155,7 @@ class CompanionStore:
         if "evidence" not in {r[1] for r in self.db.execute("PRAGMA table_info(inquiries)")}:
             self.db.execute("ALTER TABLE inquiries ADD COLUMN evidence TEXT DEFAULT ''")
         self.db.execute("CREATE INDEX IF NOT EXISTS inbound_turn ON inbound(mid)")
-        if self.db.execute("PRAGMA user_version").fetchone()[0] == 0:
+        if self.db.execute("PRAGMA user_version").fetchone()[0] < 2:
             with self.transaction():
                 keys = self.db.execute("SELECT DISTINCT chat_key FROM episodes").fetchall()
                 for (key,) in keys:
@@ -155,7 +163,7 @@ class CompanionStore:
                 for key, at in self.db.execute("""SELECT min(chat_key),updated FROM conversations
                     JOIN psychology_state USING(profile_id) GROUP BY profile_id""").fetchall():
                     self.save_psyche(key, at)
-                self.db.execute("PRAGMA user_version=1")
+                self.db.execute("PRAGMA user_version=2")
 
     def close(self):
         self.db.close()
@@ -390,8 +398,12 @@ class CompanionStore:
 
     def remember_episode(self, key, mid, now, appraisal, signal="", *, confirmed_misread=False):
         with nullcontext() if self.db.in_transaction else self.transaction():
+            event = psy.episode(appraisal,signal,confirmed_misread=confirmed_misread)
+            if self.owner_key and key == self.owner_key and self.conversation(key)["profile_id"] == self.owner_key:
+                # Preserve the numeric appraisal context when old group events are later pruned.
+                event["social_worry_at_appraisal"] = psy.mood(self.group_affect_pulses(now),now)["worry"]
             self.db.execute("INSERT INTO episodes(message_id,chat_key,created,payload) VALUES(?,?,?,?)",
-                            (mid,key,now,dump(psy.episode(appraisal,signal,confirmed_misread=confirmed_misread))))
+                            (mid,key,now,dump(event)))
             self._replay_relief(key)
 
     def _replay_relief(self, key):
@@ -402,7 +414,7 @@ class CompanionStore:
         for mid, at, raw in rows:
             event = json.loads(raw)
             accumulated *= 2 ** (-(at-last_at) / (3600 * psy.HALF_HOURS["worry"]))
-            prior = min(1., accumulated)
+            prior = min(1., accumulated + event.get("social_worry_at_appraisal", 0.0))
             appraisal = Appraisal.read(event["appraisal"])
             value = round(appraisal.relevance * psy.relief(appraisal, prior), 5)
             levels = event["levels"]
@@ -437,15 +449,32 @@ class CompanionStore:
                 AND target_id=? AND resolved_by IS NULL""", (source,key,target)).rowcount)
         return False
 
+    def record_group_affect(self, chat_key, kind, levels, now, summary="", vent_pending=False):
+        row = self.db.execute("""INSERT INTO group_affect_events(chat_key,kind,levels_json,summary,created,vent_status)
+            VALUES(?,?,?,?,?,?)""", (chat_key,kind,dump(levels),summary,now,"pending" if vent_pending else "none"))
+        return row.lastrowid
+
+    def group_affect_pulses(self, now):
+        rows = self.db.execute("""SELECT created,levels_json FROM group_affect_events
+            WHERE created BETWEEN ? AND ? ORDER BY created,id""", (now-72*3600,now))
+        return [(at,json.loads(levels)) for at,levels in rows]
+
     def psyche(self, key, now):
         conv = self.conversation(key)
-        scope = (conv["profile_id"],)
-        records = [(r[0],json.loads(r[1])) for r in self.db.execute("""SELECT e.created,e.payload FROM episodes e
-            JOIN conversations c USING(chat_key) WHERE e.valid=1 AND c.profile_id=? AND e.created<=?
-            ORDER BY e.created,e.message_id""", (*scope,now))]
-        open_ids = [r[0] for r in self.db.execute("""SELECT target_id FROM repairs JOIN conversations USING(chat_key)
-                            WHERE profile_id=? AND resolved_by IS NULL ORDER BY target_id""", scope)]
-        m = psy.mood([(ts,ev["levels"]) for ts,ev in records],now)
+        # An older conversation can share a profile id. Owner contact and private
+        # repairs must still be drawn exclusively from the bound conversation.
+        owner_profile = self.owner_key and (key == self.owner_key or conv["profile_id"] == self.owner_key)
+        scope_column = "c.chat_key" if owner_profile else "c.profile_id"
+        scope = key if owner_profile else conv["profile_id"]
+        records = [(r[0],json.loads(r[1])) for r in self.db.execute(f"""SELECT e.created,e.payload FROM episodes e
+            JOIN conversations c USING(chat_key) WHERE e.valid=1 AND {scope_column}=? AND e.created<=?
+            ORDER BY e.created,e.message_id""", (scope,now))]
+        open_ids = [r[0] for r in self.db.execute(f"""SELECT target_id FROM repairs JOIN conversations c USING(chat_key)
+                            WHERE {scope_column}=? AND resolved_by IS NULL ORDER BY target_id""", (scope,))]
+        pulses = [(ts,ev["levels"]) for ts,ev in records]
+        if self.owner_key and key == self.owner_key and conv["profile_id"] == self.owner_key:
+            pulses.extend(self.group_affect_pulses(now))
+        m = psy.mood(pulses,now)
         r = psy.relationship([ev for _,ev in records],open_ids)
         needs = psy.intrinsic(now,conv["last_bot_at"] or now,m,r)
         return dict(mood=m, relationship=r, open_repairs=open_ids, needs=needs)
@@ -508,6 +537,7 @@ class CompanionStore:
     def prune_group_history(self, now, keep_days=14, min_keep_per_group=30):
         cutoff = now - keep_days * 86400
         with self.transaction():
+            self.db.execute("DELETE FROM group_affect_events WHERE created<?",(cutoff,))
             groups = [
                 r[0]
                 for r in self.db.execute(
