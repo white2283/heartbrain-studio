@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.exe binary
+*.zip binary
+# Preserve the upstream notices verbatim.
+scripts/notices/** -text -whitespace

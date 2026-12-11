@@ -1,0 +1,15 @@
+/.venv/
+/data/
+/dist/
+/build/
+/release/
+/tools/*.exe
+__pycache__/
+*.py[cod]
+*.spec
+*.env
+*.db*
+*.lock
+.env
+*.dat
+/backups/

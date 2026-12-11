@@ -1,0 +1,76 @@
+name: Windows portable release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 发行标签，例如 v1.0.0
+        required: true
+        type: string
+permissions:
+  contents: read
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+concurrency:
+  group: portable-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 核实版本标签与当前提交
+        shell: pwsh
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v[0-9A-Za-z][0-9A-Za-z._-]{0,63}$') { throw "标签格式无效" }
+          $ref = "refs/tags/" + $env:RELEASE_TAG
+          git show-ref --verify --quiet $ref
+          if ($LASTEXITCODE -eq 0) {
+            $tagCommit = git rev-list -n 1 $ref
+            if ($tagCommit -ne (git rev-parse HEAD)) { throw "请选择标签所在的提交后重新运行" }
+          }
+          exit 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+          cache: pip
+      - run: python -m pip install -r requirements-build.txt
+      - run: python scripts/audit_public_hygiene.py
+      - run: python -m unittest discover -s tests -v
+      - run: python scripts/build_windows_zip.py --tag "$env:RELEASE_TAG"
+      - name: 解压发行包并启动 EXE 验收
+        shell: pwsh
+        run: |
+          $zip = (Get-Item -Path release/*.zip).FullName
+          python scripts/smoke_windows.py "$zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable-windows
+          path: release/*
+          if-no-files-found: error
+          compression-level: 0
+  publish:
+    needs: package
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: portable-windows
+          path: release
+      - name: 发布便携包与校验值
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = Get-Item -Path release/*.zip
+          $hash = Get-Item -Path release/*.sha256
+          $notice = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $text = "Windows 10/11 x64 用户请下载 **" + $zip.Name + "**，解压整个目录，双击其中的 EXE。首次启动会进入四步向导。" + [Environment]::NewLine + [Environment]::NewLine + "校验下载文件可使用 PowerShell 的 Get-FileHash，与附件 .sha256 的内容比较。"
+          [IO.File]::WriteAllText($notice, $text)
+          gh release create "$env:RELEASE_TAG" "$($zip.FullName)" "$($hash.FullName)" --repo "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" --title "$env:RELEASE_TAG · Windows x64" --notes-file "$notice"
